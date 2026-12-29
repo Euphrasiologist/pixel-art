@@ -665,8 +665,8 @@ impl Teletext {
     ///   [`ALPHA_YELLOW`](codes::ALPHA_YELLOW), `0x81`
     ///   [`ALPHA_RED`](codes::ALPHA_RED)).
     /// * The exception is `'£'` (U+00A3), which becomes 96, the BBC's
-    ///   character code for £. This crate's font draws byte 96 as a
-    ///   backtick.
+    ///   character code for £, drawn as a £ sign. (A backquote, also 96,
+    ///   is drawn as £ too.)
     /// * Anything else becomes `?`.
     ///
     /// Characters that would fall beyond column 39 are dropped. A `'\n'` is

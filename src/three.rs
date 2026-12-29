@@ -1141,8 +1141,9 @@ impl Screen {
     /// For a convex solid (the Platonic solids, a sphere) that hides
     /// exactly the hidden edges. For non-convex meshes (a torus, a surface)
     /// front faces can hide one another and some hidden edges remain: use
-    /// [`hidden_line`](Screen::hidden_line). This method ignores
-    /// [`Mesh::two_sided`] and always culls.
+    /// [`hidden_line`](Screen::hidden_line). A [`Mesh::two_sided`] mesh has
+    /// no back faces, so every face is kept and all its edges are drawn, as
+    /// with [`wireframe`](Screen::wireframe).
     ///
     /// # Examples
     ///
@@ -1162,7 +1163,7 @@ impl Screen {
         let mut edges = Vec::new();
         for f in &mesh.faces {
             let c = f.iter().fold(Vec3::default(), |a, &i| a + mesh.vertices[i]) * (1.0 / f.len() as f64);
-            if mesh.face_normal(f).dot(cam.to_eye(c)) <= 0.0 {
+            if !mesh.two_sided && mesh.face_normal(f).dot(cam.to_eye(c)) <= 0.0 {
                 continue;
             }
             for k in 0..f.len() {

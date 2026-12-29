@@ -1508,10 +1508,8 @@ pub fn chaos_game(rng: &mut Rng, vertices: &[(f64, f64)], ratio: f64, n: usize) 
 /// | `Tricorn` | `z → conj(z)² + c` | `z₀ = 0` | `y' = −2xy + cy` |
 ///
 /// Use it through a [`FractalView`]: [`FractalView::mandelbrot`],
-/// [`FractalView::julia`] and [`FractalView::burning_ship`] make good
-/// starting views. There is no ready-made view for the Tricorn; use
-/// `FractalView { kind: Fractal::Tricorn, ..FractalView::mandelbrot() }`,
-/// adding `.at(-0.4, 0.0, 3.6)` to leave a margin round its arms.
+/// [`FractalView::julia`], [`FractalView::burning_ship`] and
+/// [`FractalView::tricorn`] make good starting views.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Fractal {
     /// The Mandelbrot set: `z → z² + c` with `z₀ = 0` and `c` the point
@@ -1691,6 +1689,30 @@ impl FractalView {
     /// ```
     pub fn burning_ship() -> FractalView {
         FractalView { kind: Fractal::BurningShip, centre: (-0.45, -0.5), width: 3.4, ..FractalView::mandelbrot() }
+    }
+
+    /// The whole Tricorn (also called the Mandelbar set): centre
+    /// `(-0.65, 0)`, width 3.4 (other settings as
+    /// [`mandelbrot`](FractalView::mandelbrot)).
+    ///
+    /// The set lies within about `re ∈ [-2, 0.7]`, `im ∈ [-1.2, 1.2]` and
+    /// has three-fold symmetry: three "horns" with smaller tricorns along
+    /// them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pixel_art::maths::{Fractal, FractalView};
+    /// use pixel_art::Screen;
+    ///
+    /// let v = FractalView::tricorn().iterations(40);
+    /// assert_eq!(v.kind, Fractal::Tricorn);
+    /// let mut s = Screen::new(5);
+    /// s.fractal(&v, &[1, 2, 3]);
+    /// assert_eq!(s.pixel_at(640, 512), Some(0)); // the centre (-0.65, 0) is in the set
+    /// ```
+    pub fn tricorn() -> FractalView {
+        FractalView { kind: Fractal::Tricorn, centre: (-0.65, 0.0), width: 3.4, ..FractalView::mandelbrot() }
     }
 
     /// Zoom: set the complex point at the centre of the graphics window

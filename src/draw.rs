@@ -167,7 +167,7 @@
 //! assert_eq!(s.cursor(), (800.0, 300.0)); // the last triangle corner
 //! ```
 
-use crate::plot::{ArcKind, LineStyle};
+use crate::plot::ArcKind;
 use crate::raster::{FillRule, PixelSet};
 use crate::screen::{Coord, Ink, Screen};
 
@@ -487,8 +487,8 @@ impl Screen {
     /// short retraces are plotted once and EOR paths stay clean; a later part
     /// of the path that genuinely crosses an earlier part is plotted again
     /// (and so toggles under EOR). Segments longer than four times the
-    /// screen's width plus height in pixels are clipped and drawn directly,
-    /// outside this check.
+    /// screen's width plus height in pixels are first clipped to just beyond
+    /// the graphics window, then go through the same check.
     ///
     /// * No points: nothing is drawn and the point history is unchanged.
     /// * One point: the pixel containing it is plotted.
@@ -583,13 +583,25 @@ impl Screen {
                 let mut recent = [(i32::MIN, i32::MIN); 24];
                 let mut k = 0usize;
                 let mut pixels = Vec::new();
+                let size = (self.spec.width + self.spec.height) as i64;
                 for i in 0..segs {
-                    let (x0, y0) = self.px_of(abs[i].0, abs[i].1);
+                    let (mut x0, mut y0) = self.px_of(abs[i].0, abs[i].1);
                     let b = abs[(i + 1) % n];
-                    let (x1, y1) = self.px_of(b.0, b.1);
-                    if crate::raster::line_len(x0, y0, x1, y1) > 4 * (self.spec.width + self.spec.height) as i64 {
-                        self.line_abs(abs[i], b, Ink::Fg, LineStyle { omit_last: true, ..Default::default() });
-                        continue;
+                    let (mut x1, mut y1) = self.px_of(b.0, b.1);
+                    // A very long segment is clipped to just beyond the
+                    // graphics window first, so it doesn't walk millions of
+                    // off-screen pixels. Endpoints inside the window are
+                    // unchanged, so joins with neighbouring segments still
+                    // go through the same once-only check.
+                    if crate::raster::line_len(x0, y0, x1, y1) > 4 * size {
+                        let r = self.gwin.grow(2);
+                        let p0 = (x0 as f64, y0 as f64);
+                        let p1 = (x1 as f64, y1 as f64);
+                        let Some((p, q)) = crate::raster::clip_segment(p0, p1, &r) else {
+                            continue;
+                        };
+                        (x0, y0) = (p.0.round() as i32, p.1.round() as i32);
+                        (x1, y1) = (q.0.round() as i32, q.1.round() as i32);
                     }
                     crate::raster::line(x0, y0, x1, y1, |x, y| {
                         if !recent.contains(&(x, y)) {
@@ -1691,4 +1703,27 @@ pub(crate) fn dist_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f6
     let t = if l2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) };
     let (qx, qy) = (a.0 + t * dx, a.1 + t * dy);
     (p.0 - qx).hypot(p.1 - qy)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn eor_path_plots_joins_once_even_with_long_segments() {
+        let mut s = Screen::new(1);
+        s.gcol(3, 1).polyline(&[(100, 100), (200, 100), (100_000, 100)]);
+        assert_eq!(s.pixel_at(150, 100), Some(1));
+        assert_eq!(s.pixel_at(200, 100), Some(1), "join pixel toggled twice");
+        assert_eq!(s.pixel_at(1200, 100), Some(1));
+    }
+
+    #[test]
+    fn eor_closed_path_keeps_its_start_pixel() {
+        let mut s = Screen::new(1);
+        s.gcol(3, 1).polygon(&[(100, 100), (900, 100), (900, 700), (100, 700)]);
+        assert_eq!(s.pixel_at(100, 100), Some(1));
+        assert_eq!(s.pixel_at(900, 700), Some(1));
+        assert_eq!(s.pixel_at(500, 400), Some(0));
+    }
 }

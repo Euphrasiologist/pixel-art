@@ -260,7 +260,7 @@ impl ModeSpec {
             4 => vec![0, 1, 3, 7],
             _ => (0..16).collect(),
         };
-        let default_text_fg = if colours == 16 { 7 } else { colours as u8 - 1 };
+        let default_text_fg = if colours == 16 { 7 } else { (colours - 1) as u8 };
         ModeSpec {
             number: Some(n),
             width,
@@ -298,10 +298,7 @@ impl ModeSpec {
     ///
     /// # Panics
     ///
-    /// If `width` or `height` is 0, or `colours` is outside `2..=256`. Note that
-    /// `colours == 256` currently overflows when computing
-    /// [`default_text_fg`](ModeSpec::default_text_fg), which panics in debug
-    /// builds (in release builds it wraps to 255, the intended value).
+    /// If `width` or `height` is 0, or `colours` is outside `2..=256`.
     ///
     /// # Examples
     ///
@@ -329,7 +326,7 @@ impl ModeSpec {
             pixel_aspect: (1, 1),
             physical: greys.into_iter().map(Physical::Solid).collect(),
             default_map: (0..colours).map(|i| i as u8).collect(),
-            default_text_fg: colours as u8 - 1,
+            default_text_fg: (colours - 1) as u8,
         }
     }
 
@@ -351,9 +348,7 @@ impl ModeSpec {
     ///
     /// # Panics
     ///
-    /// If `palette` is empty or has more than 256 entries. A 256-entry palette
-    /// currently overflows when computing the default foreground, which panics in
-    /// debug builds.
+    /// If `palette` is empty or has more than 256 entries.
     ///
     /// # Examples
     ///
@@ -374,7 +369,7 @@ impl ModeSpec {
         self.default_map = (0..self.colours)
             .map(|i| (i as usize % palette.len()) as u8)
             .collect();
-        self.default_text_fg = self.colours as u8 - 1;
+        self.default_text_fg = (self.colours - 1) as u8;
         self
     }
 
@@ -511,5 +506,25 @@ impl From<i32> for ModeSpec {
 impl From<&ModeSpec> for ModeSpec {
     fn from(m: &ModeSpec) -> ModeSpec {
         m.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{palettes, Export, Screen};
+
+    #[test]
+    fn full_256_colour_modes_work() {
+        let spec = ModeSpec::new(16, 16, 256);
+        assert_eq!(spec.default_text_fg, 255);
+        let spec = ModeSpec::new(16, 16, 2).with_palette(&palettes::grayscale(256));
+        assert_eq!((spec.colours, spec.default_text_fg), (256, 255));
+
+        let mut s = Screen::new(spec);
+        s.gcol(0, 255).rect_fill(0, 0, 8, 8);
+        assert_eq!(s.pixel_at(0, 0), Some(255));
+        let img = s.to_image(&Export::native());
+        assert_eq!((img.width, img.height), (16, 16));
     }
 }

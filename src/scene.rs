@@ -58,8 +58,8 @@
 //!
 //! | Function | Draws with | Foreground afterwards |
 //! |---|---|---|
-//! | [`starfield`] | random entries of `colours` | **changed** to the last star's |
-//! | [`sparkle`], [`snowcaps`], [`sea`] | its colour arguments | restored |
+//! | [`starfield`], [`sparkle`] | its colour arguments | restored |
+//! | [`snowcaps`], [`sea`] | its colour arguments | restored |
 //! | [`reflection`], [`skyline`] | its colour arguments | restored |
 //! | [`mountains`], [`perspective_grid`] | the current foreground paint | unchanged |
 //! | [`pine`], [`forest`] | the current foreground paint | unchanged |
@@ -170,10 +170,8 @@ use crate::screen::{Coord, Screen};
 ///
 /// # State
 ///
-/// Unlike most functions in this module, this **leaves the graphics
-/// foreground set to the last star's colour** (as if by [`Screen::fg`]), so
-/// set your colour again afterwards. It also moves the graphics cursor.
-/// Pixels are written with the current `GCOL` action.
+/// The graphics foreground paint is restored afterwards. The graphics
+/// cursor is moved. Pixels are written with the current `GCOL` action.
 ///
 /// # Examples
 ///
@@ -182,13 +180,13 @@ use crate::screen::{Coord, Screen};
 /// use pixel_art::scene;
 ///
 /// let mut s = Screen::new(2);                   // a new screen is all colour 0
+/// s.gcol(0, RED);
 /// let mut rng = Rng::new(42);
 /// scene::starfield(&mut s, &mut rng, 200, &[WHITE, CYAN]);
 /// let stars = s.pixels().iter().filter(|&&c| c != BLACK).count();
 /// assert!(stars >= 150);                        // a few may share a pixel
 /// assert!(s.pixels().iter().all(|c| [BLACK, WHITE, CYAN].contains(c)));
-/// // The foreground is left at the last star's colour.
-/// assert!(matches!(s.foreground(), Paint::Colour(WHITE) | Paint::Colour(CYAN)));
+/// assert_eq!(s.foreground(), &Paint::Colour(RED)); // foreground restored
 /// ```
 pub fn starfield(s: &mut Screen, rng: &mut Rng, count: usize, colours: &[u8]) {
     if colours.is_empty() {
@@ -197,6 +195,7 @@ pub fn starfield(s: &mut Screen, rng: &mut Rng, count: usize, colours: &[u8]) {
     let (lw, lh) = s.logical_size();
     let (xu, yu) = s.units();
     let (ox, oy) = (-s.origin.0, -s.origin.1);
+    let saved = s.fg.clone();
     for _ in 0..count {
         let x = ox + rng.range(0.0, lw as f64);
         let y = oy + rng.range(0.0, lh as f64);
@@ -209,6 +208,7 @@ pub fn starfield(s: &mut Screen, rng: &mut Rng, count: usize, colours: &[u8]) {
             s.point(x, y);
         }
     }
+    s.fg = saved;
 }
 
 /// Draw a sparkle: a `+`-shaped glint centred on `(x, y)`, with a smaller
@@ -1503,6 +1503,7 @@ pub fn clouds(s: &mut Screen, seed: u64, y0: impl Coord, y1: impl Coord, colour:
 /// | [`window`](Skyline::window) | `(0, 0)` = automatic | window size |
 /// | [`spacing`](Skyline::spacing) | `(0, 0)` = automatic | distance between windows |
 /// | [`antennas`](Skyline::antennas) | 0.25 | chance of an antenna per building |
+/// | [`light`](Skyline::light) | 1 | colour of the lights on antenna tips |
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skyline {
     /// Ground level: the logical y (relative to the graphics origin) that
@@ -1549,9 +1550,13 @@ pub struct Skyline {
     /// and two pixels.
     pub spacing: (f64, f64),
     /// The probability, 0–1, that a building has an antenna on its roof
-    /// (default 0.25). Half of the antennas get a light at the tip in
-    /// logical colour 1.
+    /// (default 0.25). Half of the antennas get a light at the tip in the
+    /// [`light`](Skyline::light) colour.
     pub antennas: f64,
+    /// Logical colour of the one-pixel lights on antenna tips (default 1:
+    /// red in the default 4- and 16-colour palettes, white in the 2-colour
+    /// modes).
+    pub light: u8,
 }
 
 impl Default for Skyline {
@@ -1569,6 +1574,7 @@ impl Default for Skyline {
             window: (0.0, 0.0),
             spacing: (0.0, 0.0),
             antennas: 0.25,
+            light: 1,
         }
     }
 }
@@ -1589,8 +1595,7 @@ impl Default for Skyline {
 ///    by 0.3 × the width), or (three chances in six) flat.
 /// 3. **Antenna.** With probability `antennas`, a vertical line 30–90
 ///    units tall somewhere in the middle 40% of the roof, in `body`. Half
-///    of these get a one-pixel light at the tip in logical colour 1 (red
-///    in the default 4- and 16-colour palettes).
+///    of these get a one-pixel light at the tip in `light`.
 /// 4. **Windows.** A regular grid with the size of `window` and the pitch
 ///    of `spacing`, centred between the walls. Rows start one pitch above
 ///    `base` and stop at least half a pitch below the top of the body.
@@ -1667,7 +1672,7 @@ pub fn skyline(s: &mut Screen, rng: &mut Rng, cfg: &Skyline) {
             let ah = rng.range(30.0, 90.0);
             s.line(ax, top, ax, top + ah);
             if rng.chance(0.5) {
-                s.fg(1u8).point(ax, top + ah);
+                s.fg(cfg.light).point(ax, top + ah);
                 s.fg(cfg.body);
             }
         }

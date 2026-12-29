@@ -287,15 +287,13 @@
 //! The `text` methods treat only `'\n'` specially and draw every other code
 //! as a glyph.
 //!
-//! The default font draws code 96 as a backquote, so define it if you want
-//! a £ sign:
+//! The default font draws code 96 as a £ sign, as on the BBC:
 //!
 //! ```
 //! use pixel_art::Screen;
 //! let mut s = Screen::new(1);
-//! s.define_char(96, [0x1C, 0x36, 0x30, 0x7C, 0x30, 0x30, 0x7E, 0x00]);
 //! s.print("£5");
-//! assert_eq!(s.get_px(1, 3), Some(3)); // row 3 of the new glyph is .#####..
+//! assert_eq!(s.get_px(1, 3), Some(3)); // row 3 of the £ glyph is .#####..
 //! assert_eq!(s.text_cursor(), (2, 0));
 //! ```
 //!
@@ -489,9 +487,8 @@ impl Screen {
     /// Each `char` is sent to [`vdu`](Screen::vdu) as one byte:
     ///
     /// * `'\n'` sends 10 then 13 (line feed, carriage return): a new line.
-    /// * `'£'` sends 96, the BBC's code for £. (The default font draws 96 as
-    ///   a backquote; give it a £ shape with
-    ///   [`define_char`](Screen::define_char).)
+    /// * `'£'` sends 96, the BBC's code for £, which the default font draws
+    ///   as a £ sign. (A backquote is also 96, so it prints as £ too.)
     /// * Any other `char` up to U+00FF sends its own value. So `'\u{80}'` to
     ///   `'\u{FF}'` print user-defined characters 128–255, and control
     ///   characters (U+0000–U+001F and U+007F) act as VDU codes, taking any
@@ -1068,9 +1065,12 @@ impl Screen {
             }
             px += 8 * sx;
         }
+        // Leave the cursor at the top-left of the next character cell: the
+        // left edge of pixel `px`, and the highest logical y still inside
+        // pixel row `py` (its top edge belongs to the row above).
         let (cx, cy) = self.centre_abs(px, py);
         let (xu, yu) = self.units();
-        self.push_point(cx - xu / 2.0, cy + yu / 2.0);
+        self.push_point(cx - xu / 2.0, cy + yu / 2.0 - 1f64.min(yu / 2.0));
         self
     }
 
@@ -1246,4 +1246,21 @@ macro_rules! __vdu_bytes {
     ($b:ident; $e:expr) => {
         $b.push((($e) as i64) as u8);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn text_leaves_cursor_in_the_same_pixel_row() {
+        let mut s = Screen::new(2);
+        s.text(16, 1008, "AB");
+        let (x, y) = s.cursor();
+        assert_eq!(s.to_pixel(x, y), (2 + 16, 3));
+        s.text(0, 1023, "A");
+        let (x, y) = s.cursor();
+        assert_eq!(s.to_pixel(x, y), (8, 0));
+        assert!(y < 1024.0);
+    }
 }

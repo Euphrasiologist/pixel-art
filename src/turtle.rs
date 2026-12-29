@@ -421,12 +421,12 @@ impl LSystem {
     /// replacement, in parallel; others are copied. `expand(0)` is the
     /// axiom itself.
     ///
-    /// **Size cap.** Strings grow exponentially, so output is capped at
-    /// about 4 million bytes (characters, for ASCII rules). Once a
-    /// generation's output passes 4,000,000 bytes, the rest of that
-    /// generation is dropped and later generations rewrite the shortened
-    /// string. The result is then only the *beginning* of the curve, drawn
-    /// in full detail. Each preset's docs give a sensible range of `n`.
+    /// **Size cap.** Strings grow exponentially, so the output is limited to
+    /// 4,000,000 bytes (characters, for ASCII rules). If a generation would
+    /// be longer than that, expansion stops and the last generation that
+    /// fits is returned, so you always get a whole curve, just at a lower
+    /// level of detail than asked for. Each preset's docs give a sensible
+    /// range of `n`.
     ///
     /// # Examples
     ///
@@ -435,20 +435,29 @@ impl LSystem {
     /// let koch = LSystem::koch();
     /// assert_eq!(koch.expand(0), "F--F--F");
     /// assert_eq!(koch.expand(1), "F+F--F+F--F+F--F+F--F+F--F+F");
-    /// assert!(LSystem::bush().expand(8).len() <= 4_000_100);   // capped
+    ///
+    /// // Past the cap, more rewrites change nothing.
+    /// let bush = LSystem::bush();
+    /// assert!(bush.expand(12).len() <= 4_000_000);
+    /// assert_eq!(bush.expand(12), bush.expand(13));
     /// ```
     pub fn expand(&self, n: u32) -> String {
+        const MAX_LEN: usize = 4_000_000;
         let mut s = self.axiom.clone();
         for _ in 0..n {
-            let mut out = String::with_capacity(s.len() * 2);
+            let mut out = String::with_capacity((s.len() * 2).min(MAX_LEN + 64));
             for c in s.chars() {
                 match self.rules.iter().find(|(k, _)| *k == c) {
                     Some((_, r)) => out.push_str(r),
                     None => out.push(c),
                 }
-                if out.len() > 4_000_000 {
-                    break;
+                if out.len() > MAX_LEN {
+                    // Too long: keep the last whole generation.
+                    return s;
                 }
+            }
+            if out == s {
+                break; // no rule applies any more
             }
             s = out;
         }

@@ -65,9 +65,10 @@
 //! characters `'\u{80}'` to `'\u{FF}'`. The [`udg`] module has some ready-made
 //! ones.
 //!
-//! The default font follows ASCII, so code 96 is a backquote rather than
-//! the BBC's £ sign, although [`Screen::print`](crate::Screen::print) sends
-//! `'£'` as 96; define code 96 if you need a £.
+//! The default font follows ASCII except at code 96, which is the BBC's £
+//! sign rather than a backquote. [`Screen::print`](crate::Screen::print)
+//! sends `'£'` as 96, so `"£5"` prints as expected; a backquote `` ` `` in a
+//! string also prints as £, as it did on the BBC.
 //!
 //! A glyph pixel is one screen pixel, so a character covers 8 × `x_units`
 //! by 8 × `y_units` logical units: 32×32 in MODE 1, 64×32 in MODE 2.
@@ -115,8 +116,8 @@ pub type Glyph = [u8; 8];
 /// Printable ASCII, characters 32 (space) to 126 (`~`).
 ///
 /// The glyph for character code `c` is `ASCII[c - 32]`; [`Font::default`]
-/// puts these in codes 32–126. Code 96 is the backquote `` ` `` (not the
-/// BBC's £) and code 95 the underscore, drawn on the bottom row.
+/// puts these in codes 32–126. Code 96 is the BBC's £ sign (where ASCII has
+/// the backquote) and code 95 the underscore, drawn on the bottom row.
 ///
 /// ```
 /// use pixel_art::font::{Font, ASCII};
@@ -189,7 +190,7 @@ pub const ASCII: [Glyph; 95] = [
     [0x3E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x3E, 0x00], // ]
     [0x18, 0x3C, 0x66, 0x42, 0x00, 0x00, 0x00, 0x00], // ^
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF], // _
-    [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00], // `
+    [0x1C, 0x36, 0x30, 0x7C, 0x30, 0x30, 0x7E, 0x00], // £ (code 96, as on the BBC)
     [0x00, 0x00, 0x3C, 0x06, 0x3E, 0x66, 0x3E, 0x00], // a
     [0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x7C, 0x00], // b
     [0x00, 0x00, 0x3C, 0x66, 0x60, 0x66, 0x3C, 0x00], // c
