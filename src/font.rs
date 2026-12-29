@@ -4,11 +4,126 @@
 //! Each glyph is 8 bytes, top row first; the most significant bit of each
 //! byte is the leftmost pixel. This is the same layout `VDU 23` uses, so any
 //! BBC character definition can be pasted straight in.
+//!
+//! # The glyph format
+//!
+//! A [`Glyph`] is `[u8; 8]`: one byte per row, from the top row down. In
+//! each byte, bit 7 (&80, the most significant) is the leftmost pixel and
+//! bit 0 (&01) the rightmost. A 1 bit is an *ink* pixel, drawn in the text
+//! or graphics colour; a 0 bit is *paper*, filled with the text background
+//! in VDU 4 mode and left untouched (transparent) by VDU 5 text and
+//! [`Screen::text`](crate::Screen::text). Here is the letter A from the
+//! built-in font:
+//!
+//! ```text
+//! byte   binary     pixels
+//! 0x3C   00111100   ..####..
+//! 0x66   01100110   .##..##.
+//! 0x66   01100110   .##..##.
+//! 0x7E   01111110   .######.
+//! 0x66   01100110   .##..##.
+//! 0x66   01100110   .##..##.
+//! 0x66   01100110   .##..##.
+//! 0x00   00000000   ........
+//! ```
+//!
+//! so `'A'` is `[0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00]`. Writing
+//! the rows as binary literals lets you draw the shape in the source:
+//!
+//! ```
+//! use pixel_art::font::Glyph;
+//! let arrow: Glyph = [
+//!     0b0001_1000,
+//!     0b0011_1100,
+//!     0b0111_1110,
+//!     0b1111_1111,
+//!     0b0001_1000,
+//!     0b0001_1000,
+//!     0b0001_1000,
+//!     0b0000_0000,
+//! ];
+//! assert_eq!(arrow[3], 0xFF);
+//! ```
+//!
+//! # Fonts and `VDU 23`
+//!
+//! Every [`Screen`](crate::Screen) has its own 256-character [`Font`],
+//! indexed by character code. It starts as [`Font::default`]: printable
+//! ASCII ([`ASCII`]) in codes 32–126, and blank glyphs everywhere else. You
+//! change a character in any of these equivalent ways:
+//!
+//! * BBC BASIC's `VDU 23,code,b0,b1,b2,b3,b4,b5,b6,b7`, sent with
+//!   [`Screen::vdu`](crate::Screen::vdu) or [`vdu!`](crate::vdu!), for
+//!   codes 32–255 (`VDU 23` with codes 0–31 are other commands);
+//! * [`Screen::define_char`](crate::Screen::define_char), for any code 0–255;
+//! * [`Font::define`] on a `Font` of your own.
+//!
+//! [`Screen::glyph`](crate::Screen::glyph) reads a character back. A new
+//! definition applies to everything printed afterwards (text already on
+//! screen is not redrawn), and survives a change of mode. Codes 128–255 are
+//! the usual place for your own shapes: Rust strings reach them with the
+//! characters `'\u{80}'` to `'\u{FF}'`. The [`udg`] module has some ready-made
+//! ones.
+//!
+//! The default font follows ASCII, so code 96 is a backquote rather than
+//! the BBC's £ sign, although [`Screen::print`](crate::Screen::print) sends
+//! `'£'` as 96; define code 96 if you need a £.
+//!
+//! A glyph pixel is one screen pixel, so a character covers 8 × `x_units`
+//! by 8 × `y_units` logical units: 32×32 in MODE 1, 64×32 in MODE 2.
+//!
+//! # Examples
+//!
+//! ```
+//! use pixel_art::{font::udg, vdu, Screen};
+//! let mut s = Screen::new(1);
+//! // VDU 23,240,... defines character 240 (here as the alien from `udg`).
+//! vdu!(s => 23, 240, 0x18, 0x3C, 0x7E, 0xDB, 0xFF, 0x24, 0x5A, 0xA5);
+//! assert_eq!(s.glyph(240), udg::ALIEN);
+//! s.define_char(241, udg::HEART);    // the same thing, without VDU
+//! s.print("\u{F0}\u{F1}");           // print characters 240 and 241
+//! assert_eq!(s.text_cursor(), (2, 0));
+//! ```
 
 /// A glyph: eight rows of eight pixels, MSB = left.
+///
+/// Byte 0 is the top row and byte 7 the bottom row. In each byte bit 7
+/// (&80) is the leftmost pixel and bit 0 (&01) the rightmost; a 1 bit is
+/// an ink pixel. This is the layout of BBC BASIC's `VDU 23,code,b0,…,b7`.
+///
+/// ```text
+/// 0x18   ...##...
+/// 0x3C   ..####..
+/// 0x7E   .######.
+/// 0xDB   ##.##.##
+/// 0xFF   ########
+/// 0x24   ..#..#..
+/// 0x5A   .#.##.#.
+/// 0xA5   #.#..#.#
+/// ```
+///
+/// ```
+/// use pixel_art::font::{udg, Glyph};
+/// let g: Glyph = [0x18, 0x3C, 0x7E, 0xDB, 0xFF, 0x24, 0x5A, 0xA5];
+/// assert_eq!(g, udg::ALIEN);
+/// // Row 3 is ##.##.##: column 0 (the leftmost) is set, column 2 is clear.
+/// assert_ne!(g[3] & (0x80 >> 0), 0);
+/// assert_eq!(g[3] & (0x80 >> 2), 0);
+/// ```
 pub type Glyph = [u8; 8];
 
 /// Printable ASCII, characters 32 (space) to 126 (`~`).
+///
+/// The glyph for character code `c` is `ASCII[c - 32]`; [`Font::default`]
+/// puts these in codes 32–126. Code 96 is the backquote `` ` `` (not the
+/// BBC's £) and code 95 the underscore, drawn on the bottom row.
+///
+/// ```
+/// use pixel_art::font::{Font, ASCII};
+/// let a = ASCII[(b'A' - 32) as usize];
+/// assert_eq!(a, [0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00]);
+/// assert_eq!(Font::default().glyph(b'A'), &a);
+/// ```
 pub const ASCII: [Glyph; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // space
     [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00], // !
@@ -108,6 +223,25 @@ pub const ASCII: [Glyph; 95] = [
 ];
 
 /// A full 256-character font table, ready for redefinition.
+///
+/// One 8×8 [`Glyph`] for each character code 0–255. Every
+/// [`Screen`](crate::Screen) has one (as does a
+/// [`Teletext`](crate::teletext::Teletext) page); change a screen's with
+/// [`Screen::define_char`](crate::Screen::define_char) or `VDU 23` and read
+/// it with [`Screen::glyph`](crate::Screen::glyph). A standalone `Font` is
+/// handy for your own rendering, for example with
+/// [`Sprite::from_glyph`](crate::Sprite::from_glyph).
+///
+/// [`Font::default`] has [`ASCII`] in codes 32–126 and blank (all-zero)
+/// glyphs in 0–31 and 127–255.
+///
+/// ```
+/// use pixel_art::font::{udg, Font};
+/// let mut f = Font::default();
+/// assert_eq!(f.glyph(200), &[0; 8]);   // blank until defined
+/// f.define(200, udg::STAR);
+/// assert_eq!(f.glyph(200), &udg::STAR);
+/// ```
 #[derive(Clone)]
 pub struct Font {
     glyphs: Box<[Glyph; 256]>,
@@ -125,42 +259,195 @@ impl Default for Font {
 
 impl Font {
     /// The glyph for a character code.
+    ///
+    /// Any code 0–255 is valid; codes never defined give whatever the font
+    /// started with (blank, except printable ASCII in a default font).
     pub fn glyph(&self, code: u8) -> &Glyph {
         &self.glyphs[code as usize]
     }
 
     /// Redefine a character (the `VDU 23,code,...` command).
+    ///
+    /// Replaces the glyph for `code` (any of 0–255) with `glyph`, whose
+    /// format is described on [`Glyph`]. On a screen, `VDU 23,code,b0,…,b7`
+    /// (for codes 32–255) and
+    /// [`Screen::define_char`](crate::Screen::define_char) do this.
     pub fn define(&mut self, code: u8, glyph: Glyph) {
         self.glyphs[code as usize] = glyph;
     }
 }
 
 /// Useful shapes to load with [`Screen::define_char`](crate::Screen::define_char).
+///
+/// "UDG" is the 8-bit-era name for a *user-defined graphic*: a character
+/// redefined to be a little picture. Each constant here is a [`Glyph`]
+/// (8 rows, top first, MSB = leftmost pixel). Put one in a character code,
+/// usually 128–255, with [`Screen::define_char`](crate::Screen::define_char)
+/// or `VDU 23`, then print it; or turn it into a sprite with
+/// [`Sprite::from_glyph`](crate::Sprite::from_glyph). The tiling shades
+/// (`CHECKER`, `LIGHT_SHADE`, `DARK_SHADE`, `STRIPES`) join up seamlessly
+/// when printed side by side.
+///
+/// ```
+/// use pixel_art::{font::udg, Screen};
+/// let mut s = Screen::new(2);
+/// s.define_char(128, udg::ROCKET).define_char(129, udg::STAR);
+/// s.print("\u{80} \u{81}");                  // rocket, space, star
+/// assert_eq!(s.glyph(128), udg::ROCKET);
+/// ```
 pub mod udg {
     use super::Glyph;
 
-    /// A solid block.
+    /// A solid block: every pixel set.
+    ///
+    /// ```text
+    /// ########  0xFF  (all eight rows)
+    /// ```
     pub const BLOCK: Glyph = [0xFF; 8];
-    /// 50% checkerboard.
+    /// 50% checkerboard: alternate pixels set, offset on each row.
+    ///
+    /// ```text
+    /// #.#.#.#.  0xAA
+    /// .#.#.#.#  0x55
+    /// #.#.#.#.  0xAA
+    /// .#.#.#.#  0x55
+    /// #.#.#.#.  0xAA
+    /// .#.#.#.#  0x55
+    /// #.#.#.#.  0xAA
+    /// .#.#.#.#  0x55
+    /// ```
     pub const CHECKER: Glyph = [0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55];
-    /// 25% dots.
+    /// Light shade: sparse dots, 8 pixels of 64 (12.5%) set. The exact
+    /// inverse of [`DARK_SHADE`].
+    ///
+    /// ```text
+    /// #...#...  0x88
+    /// ........  0x00
+    /// ..#...#.  0x22
+    /// ........  0x00
+    /// #...#...  0x88
+    /// ........  0x00
+    /// ..#...#.  0x22
+    /// ........  0x00
+    /// ```
     pub const LIGHT_SHADE: Glyph = [0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00];
-    /// 75% shade.
+    /// Dark shade: all but 8 pixels of 64 set (87.5%). The exact inverse of
+    /// [`LIGHT_SHADE`].
+    ///
+    /// ```text
+    /// .###.###  0x77
+    /// ########  0xFF
+    /// ##.###.#  0xDD
+    /// ########  0xFF
+    /// .###.###  0x77
+    /// ########  0xFF
+    /// ##.###.#  0xDD
+    /// ########  0xFF
+    /// ```
     pub const DARK_SHADE: Glyph = [0x77, 0xFF, 0xDD, 0xFF, 0x77, 0xFF, 0xDD, 0xFF];
-    /// Horizontal stripes.
+    /// Horizontal stripes: rows 0, 2, 4 and 6 solid, the others empty.
+    ///
+    /// ```text
+    /// ########  0xFF
+    /// ........  0x00
+    /// ########  0xFF
+    /// ........  0x00
+    /// ########  0xFF
+    /// ........  0x00
+    /// ########  0xFF
+    /// ........  0x00
+    /// ```
     pub const STRIPES: Glyph = [0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00];
-    /// A twinkling star.
+    /// A twinkling star: a cross with a thicker centre, 7 pixels across.
+    ///
+    /// ```text
+    /// ...#....  0x10
+    /// ...#....  0x10
+    /// ..###...  0x38
+    /// #######.  0xFE
+    /// ..###...  0x38
+    /// ...#....  0x10
+    /// ...#....  0x10
+    /// ........  0x00
+    /// ```
     pub const STAR: Glyph = [0x10, 0x10, 0x38, 0xFE, 0x38, 0x10, 0x10, 0x00];
     /// A heart.
+    ///
+    /// ```text
+    /// .##.##..  0x6C
+    /// #######.  0xFE
+    /// #######.  0xFE
+    /// #######.  0xFE
+    /// .#####..  0x7C
+    /// ..###...  0x38
+    /// ...#....  0x10
+    /// ........  0x00
+    /// ```
     pub const HEART: Glyph = [0x6C, 0xFE, 0xFE, 0xFE, 0x7C, 0x38, 0x10, 0x00];
-    /// A small alien.
+    /// A small alien, in the style of Space Invaders.
+    ///
+    /// ```text
+    /// ...##...  0x18
+    /// ..####..  0x3C
+    /// .######.  0x7E
+    /// ##.##.##  0xDB
+    /// ########  0xFF
+    /// ..#..#..  0x24
+    /// .#.##.#.  0x5A
+    /// #.#..#.#  0xA5
+    /// ```
     pub const ALIEN: Glyph = [0x18, 0x3C, 0x7E, 0xDB, 0xFF, 0x24, 0x5A, 0xA5];
-    /// A little rocket, pointing up.
+    /// A little rocket, pointing up, with fins and exhaust.
+    ///
+    /// ```text
+    /// ...##...  0x18
+    /// ..####..  0x3C
+    /// ..####..  0x3C
+    /// ..####..  0x3C
+    /// .######.  0x7E
+    /// ########  0xFF
+    /// .#.##.#.  0x5A
+    /// ..#..#..  0x24
+    /// ```
     pub const ROCKET: Glyph = [0x18, 0x3C, 0x3C, 0x3C, 0x7E, 0xFF, 0x5A, 0x24];
-    /// A pine tree.
+    /// A pine tree: two tiers of branches on a trunk.
+    ///
+    /// ```text
+    /// ...##...  0x18
+    /// ..####..  0x3C
+    /// .######.  0x7E
+    /// ..####..  0x3C
+    /// .######.  0x7E
+    /// ########  0xFF
+    /// ...##...  0x18
+    /// ...##...  0x18
+    /// ```
     pub const TREE: Glyph = [0x18, 0x3C, 0x7E, 0x3C, 0x7E, 0xFF, 0x18, 0x18];
-    /// A person.
+    /// A person: a stick figure with arms out.
+    ///
+    /// ```text
+    /// ...##...  0x18
+    /// ...##...  0x18
+    /// .######.  0x7E
+    /// ...##...  0x18
+    /// ...##...  0x18
+    /// ..#..#..  0x24
+    /// .#....#.  0x42
+    /// ........  0x00
+    /// ```
     pub const PERSON: Glyph = [0x18, 0x18, 0x7E, 0x18, 0x18, 0x24, 0x42, 0x00];
-    /// A window with four panes.
+    /// A window with four panes; printed side by side, windows make the front
+    /// of a building.
+    ///
+    /// ```text
+    /// ########  0xFF
+    /// #..##..#  0x99
+    /// #..##..#  0x99
+    /// ########  0xFF
+    /// ########  0xFF
+    /// #..##..#  0x99
+    /// #..##..#  0x99
+    /// ########  0xFF
+    /// ```
     pub const WINDOW: Glyph = [0xFF, 0x99, 0x99, 0xFF, 0xFF, 0x99, 0x99, 0xFF];
 }

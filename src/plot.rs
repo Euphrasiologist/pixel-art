@@ -1,79 +1,457 @@
 //! BBC BASIC's `PLOT k,x,y` and the primitives behind it.
 //!
-//! The PLOT code `k` encodes both *what* to draw and *how*:
+//! On the BBC Micro almost all graphics go through one statement,
+//! `PLOT k,x,y` (sent to the VDU driver as `VDU 25,k,x;y;`). The number
+//! `k` (0–255) says *what* to draw and *how*, and (`x`, `y`) is a point.
+//! Even `MOVE x,y` and `DRAW x,y` are just `PLOT 4,x,y` and `PLOT 5,x,y`.
+//! [`Screen::plot`] implements codes 0–207 as a BBC Micro with the Graphics
+//! Extension ROM (GXR) fitted does them, which is what BBC Micro Bot runs.
+//! The convenience methods in [`draw`](crate::draw) are built on the same
+//! primitives.
 //!
-//! * `k & 3` — 0 move only, 1 foreground, 2 logical inverse, 3 background.
-//! * `k & 4` — 0 relative to the graphics cursor, 4 absolute.
-//! * `k & !7` — the shape group:
+//! # The point history
 //!
-//! | Group | Shape |
-//! |-------|-------|
-//! | 0     | solid line |
-//! | 8     | solid line, last point omitted |
-//! | 16    | dotted line |
-//! | 24    | dotted line, last point omitted |
-//! | 32    | solid line, first point omitted |
-//! | 40    | solid line, both ends omitted |
-//! | 48    | dotted line, first point omitted, pattern continued |
-//! | 56    | dotted line, both ends omitted, pattern continued |
-//! | 64    | single point |
-//! | 72    | horizontal line fill left and right over background |
-//! | 80    | triangle fill (last two points and this one) |
-//! | 88    | horizontal line fill right up to background |
-//! | 96    | rectangle fill (last point and this one are corners) |
-//! | 104   | horizontal line fill left and right up to foreground |
-//! | 112   | parallelogram fill (last two points and this one) |
-//! | 120   | horizontal line fill right over foreground |
-//! | 128   | flood fill a background-coloured region |
-//! | 136   | flood fill up to a foreground-coloured boundary |
-//! | 144   | circle outline (centre = last point, through this one) |
-//! | 152   | circle fill |
-//! | 160   | arc (centre, start, end: anticlockwise) |
-//! | 168   | segment fill |
-//! | 176   | sector fill |
-//! | 184   | block move (`k&3`=1) or copy (`k&3`=2,3) of a rectangle |
-//! | 192   | ellipse outline (centre, horizontal extent, top point) |
-//! | 200   | ellipse fill |
+//! The screen remembers the last points visited, in absolute logical
+//! coordinates (so a later change of origin does not move them). Shapes
+//! are defined by these points and the new one, which this documentation
+//! calls:
+//!
+//! * `new`: the point given to this PLOT;
+//! * `cur`: the graphics cursor, the point visited last
+//!   ([`Screen::cursor`]);
+//! * `prev`: the point visited before `cur`.
+//!
+//! After a PLOT, whatever it drew (even nothing), `new` joins the history:
+//! the old `cur` becomes `prev` and `new` becomes `cur`. The one exception
+//! is a horizontal line fill that fills something (see below). Other
+//! methods that move the graphics cursor add to the same history.
+//!
+//! # The code `k`
+//!
+//! `k` is made of three fields:
+//!
+//! | Field       | Meaning                                                      |
+//! |-------------|--------------------------------------------------------------|
+//! | `k AND 3`   | colour: 0 move only, 1 foreground, 2 inverse, 3 background   |
+//! | `k AND 4`   | 0: `x`, `y` relative to the cursor; 4: absolute              |
+//! | `k AND &F8` | the shape group: 0, 8, 16, …, 248 (see the table below)      |
+//!
+//! **Colour, `k AND 3`:**
+//!
+//! * 0, *move*: nothing is drawn, whatever the group, but the point still
+//!   joins the history. This is how you set up `cur` and `prev` before a
+//!   triangle, arc, ellipse and so on.
+//! * 1, *foreground*: plot with the graphics foreground colour or pattern
+//!   and its GCOL action (set by `GCOL a,c` with `c` below 128; see
+//!   [`Screen::gcol`]).
+//! * 2, *logical inverse*: invert each pixel's colour number, ignoring the
+//!   colours and actions: when the number of colours is a power of two `c`
+//!   becomes `c XOR (colours − 1)`, otherwise `colours − 1 − c`.
+//! * 3, *background*: plot with the graphics background colour or pattern
+//!   and its GCOL action (set by `GCOL a,c` with `c` of 128 or more).
+//!
+//! **Relative or absolute, `k AND 4`:**
+//!
+//! * 0, *relative*: `new` = `cur` + (`x`, `y`); the origin doesn't matter.
+//! * 4, *absolute*: `new` = (`x`, `y`) measured from the graphics origin
+//!   ([`Screen::origin`], `VDU 29`).
+//!
+//! So within each group of eight codes: +0 move relative, +1 foreground
+//! relative, +2 inverse relative, +3 background relative, +4 move absolute,
+//! +5 foreground absolute, +6 inverse absolute, +7 background absolute. The
+//! most common codes are 4 (`MOVE`) and the "+5" ones: 5 (`DRAW`), 69
+//! (point), 85 (triangle), 101 (rectangle), 157 (filled circle) and so on.
+//!
+//! # Shape groups
+//!
+//! | `k`     | Shape                                         | Points used                     |
+//! |---------|-----------------------------------------------|---------------------------------|
+//! | 0–7     | solid line                                    | `cur` to `new`                  |
+//! | 8–15    | solid line, last point omitted                | `cur` to `new`                  |
+//! | 16–23   | dotted line, pattern restarted                | `cur` to `new`                  |
+//! | 24–31   | dotted line, last point omitted, restarted    | `cur` to `new`                  |
+//! | 32–39   | solid line, first point omitted               | `cur` to `new`                  |
+//! | 40–47   | solid line, both end points omitted           | `cur` to `new`                  |
+//! | 48–55   | dotted line, first point omitted, continued   | `cur` to `new`                  |
+//! | 56–63   | dotted line, both ends omitted, continued     | `cur` to `new`                  |
+//! | 64–71   | single point                                  | `new`                           |
+//! | 72–79   | line fill left and right over background      | starts at `new`                 |
+//! | 80–87   | filled triangle                               | `prev`, `cur`, `new`            |
+//! | 88–95   | line fill right up to background              | starts at `new`                 |
+//! | 96–103  | filled rectangle                              | corners `cur`, `new`            |
+//! | 104–111 | line fill left and right up to foreground     | starts at `new`                 |
+//! | 112–119 | filled parallelogram                          | `prev`, `cur`, `new` (+ 4th)    |
+//! | 120–127 | line fill right over foreground               | starts at `new`                 |
+//! | 128–135 | flood fill over background                    | starts at `new`                 |
+//! | 136–143 | flood fill up to foreground                   | starts at `new`                 |
+//! | 144–151 | circle outline                                | centre `cur`, through `new`     |
+//! | 152–159 | filled circle                                 | centre `cur`, through `new`     |
+//! | 160–167 | arc, anticlockwise                            | centre `prev`, `cur` to `new`   |
+//! | 168–175 | filled segment (arc and chord)                | centre `prev`, `cur` to `new`   |
+//! | 176–183 | filled sector (pie slice)                     | centre `prev`, `cur` to `new`   |
+//! | 184–191 | block move (`k AND 3` = 1) or copy (2 or 3)   | source `prev`–`cur`, to `new`   |
+//! | 192–199 | ellipse outline                               | centre `prev`, `cur`, top `new` |
+//! | 200–207 | filled ellipse                                | centre `prev`, `cur`, top `new` |
+//! | 208–255 | not implemented: nothing drawn                | `new`                           |
 //!
 //! Groups 96 and up came from the Acorn Graphics Extension ROM (GXR) and
 //! the Master's built-in graphics; BBC Micro Bot runs with the GXR fitted.
-
+//!
+//! ## Lines (0–63)
+//!
+//! A straight line from the pixel containing `cur` to the pixel containing
+//! `new`, each pixel plotted once. The groups differ in two ways:
+//!
+//! * *Omitted ends*: the first pixel (at `cur`), the last pixel (at `new`)
+//!   or both are not plotted. Drawing a polyline with "last point omitted"
+//!   plots each shared corner once, which matters when plotting with EOR.
+//! * *Dotted*: only pixels where the dot pattern has a 1 bit are plotted
+//!   (set with [`Screen::set_dot_pattern`] or `VDU 23,6`; the default &AA
+//!   plots every other pixel; see also [`Screen::set_dot_length`]). Every
+//!   pixel along the line, plotted or not and omitted ends included, uses
+//!   one step of the pattern. Groups 16 and 24 restart the pattern at the
+//!   start of the line; groups 48 and 56 carry on from where the previous
+//!   dotted line stopped, so a dotted polyline keeps an even rhythm.
+//!
+//! Very long lines (more than 4 × (width + height) pixels) are clipped to
+//! the graphics window before they are drawn.
+//!
+//! ## Points (64–71)
+//!
+//! The single pixel containing `new`.
+//!
+//! ## Horizontal line fills (72–79, 88–95, 104–111, 120–127)
+//!
+//! Starting at the pixel containing `new`, fill along that row while the
+//! pixels pass a colour test, stopping at the edge of the graphics window.
+//! "Background" and "foreground" mean the colour numbers of the graphics
+//! background and foreground (for a pattern, its first cell). If the
+//! starting pixel fails the test, or is outside the graphics window,
+//! nothing is drawn.
+//!
+//! | `k`     | Direction      | Fills pixels that are      | BBC name                       |
+//! |---------|----------------|----------------------------|--------------------------------|
+//! | 72–79   | left and right | the background colour      | to non-background              |
+//! | 88–95   | right only     | not the background colour  | right to background            |
+//! | 104–111 | left and right | not the foreground colour  | to foreground                  |
+//! | 120–127 | right only     | the foreground colour      | right to non-foreground        |
+//!
+//! When a run is filled, the history gets the centre of its left end pixel
+//! and then of its right end pixel instead of `new`, so afterwards `prev`
+//! is the left end and `cur` the right end. If nothing is filled, `new`
+//! joins the history as usual.
+//!
+//! ## Triangles (80–87)
+//!
+//! The filled triangle with corners `prev`, `cur` and `new`, including every
+//! pixel its edges pass through, so it meets lines drawn along the same
+//! edges, and neighbouring triangles, without gaps. Each pixel is plotted
+//! once. Repeating PLOT 85 draws a strip of triangles, each sharing an edge
+//! with the one before: two make a rectangle.
+//!
+//! ## Rectangles (96–103)
+//!
+//! The filled, axis-aligned rectangle with opposite corners at `cur` and
+//! `new`, including both corner pixels.
+//!
+//! ## Parallelograms (112–119)
+//!
+//! The filled parallelogram with corners `prev`, `cur`, `new` and a fourth
+//! corner at `prev + new − cur` (the corner opposite `cur`), edges included.
+//!
+//! ## Flood fills (128–143)
+//!
+//! Fill the region of pixels joined to the pixel containing `new` (through
+//! their edges, not their corners), within the graphics window:
+//!
+//! * 128–135: the region of pixels in the graphics background colour (BBC:
+//!   "flood fill to non-background").
+//! * 136–143: the region of pixels *not* in the graphics foreground colour,
+//!   so it stops at a foreground-coloured boundary (BBC: "flood fill to
+//!   foreground").
+//!
+//! If the starting pixel is not part of such a region, nothing happens. The
+//! whole region is found before any pixel is painted, so filling with a
+//! pattern, EOR or the inverse works.
+//!
+//! ## Circles (144–159)
+//!
+//! A circle centred on `cur` and passing through `new`: its radius is the
+//! distance from `cur` to `new` in logical units. With a relative code
+//! `new` = `cur` + (`x`, `y`), so `PLOT 145,r,0` (outline) or `PLOT 153,r,0`
+//! (filled) gives radius `r` around the cursor. 144–151 draw the outline,
+//! 152–159 the filled disc. The circle is round in logical units, so it
+//! looks round even where pixels are not square.
+//!
+//! ## Arcs, segments and sectors (160–183)
+//!
+//! Part of a circle centred on `prev`. Its radius is the distance from
+//! `prev` to `cur`, and it runs anticlockwise from the direction of `cur`
+//! to the direction of `new`, as seen from `prev`; `new` need not be on the
+//! circle. If the two directions are the same you get the whole circle.
+//!
+//! * 160–167, *arc*: just the curve.
+//! * 168–175, *segment*: the filled region between the arc and the straight
+//!   chord joining its ends.
+//! * 176–183, *sector*: the filled "pie slice" between the arc and the two
+//!   radii to its ends.
+//!
+//! ## Block move and copy (184–191)
+//!
+//! Copy a rectangle of pixels. The source is the rectangle with opposite
+//! corners at `prev` and `cur` (corner pixels included), and its bottom-left
+//! pixel goes to the pixel containing `new`. Here `k AND 3` chooses the
+//! operation instead of a colour: 0 does nothing, 1 *moves* (the source is
+//! first filled with the graphics background colour), and 2 and 3 *copy*.
+//! Colour numbers are copied unchanged, ignoring GCOL actions. Writes are
+//! clipped to the graphics window; the source may be anywhere on screen,
+//! and may overlap the destination.
+//!
+//! ## Ellipses (192–207)
+//!
+//! An ellipse centred on `prev`:
+//!
+//! * `cur` sets the horizontal semi-axis `a` = |`cur.x` − `prev.x`| (its y
+//!   is ignored): the ellipse crosses the horizontal line through its centre
+//!   at `prev.x − a` and `prev.x + a`.
+//! * `new` is the top of the ellipse: the vertical semi-axis is
+//!   `b` = |`new.y` − `prev.y`|, and if `new` is not straight above the
+//!   centre the ellipse is sheared sideways by `s` = `new.x` − `prev.x`.
+//!
+//! The curve is x = `prev.x` + a cos t + s sin t, y = `prev.y` + b sin t,
+//! which gives a tilted ellipse when `s` is not 0. 192–199 draw the outline,
+//! 200–207 the filled ellipse.
+//!
+//! ## Codes 208–255
+//!
+//! Not implemented: nothing is drawn, but `new` still joins the history, so
+//! they act as moves.
+//!
+//! # Pixels and clipping
+//!
+//! * A point belongs to the pixel that contains it, and lines, rectangles,
+//!   triangles and fills start from those pixels.
+//! * Everything is clipped to the graphics window
+//!   ([`Screen::graphics_window`], `VDU 24`).
+//! * Each pixel of a shape is plotted exactly once, so EOR and inverse
+//!   plotting give clean results.
+//! * Circles, ellipses, arcs, segments and sectors are centred on the centre
+//!   of the pixel containing their centre point. A pixel belongs to a filled
+//!   shape if its centre is inside; an outline is made of the pixels of the
+//!   filled shape that have a neighbour (left, right, above or below)
+//!   outside it. A circle, ellipse, segment or sector too small to cover any
+//!   pixel centre still plots one pixel.
+//!
+//! # Examples
+//!
+//! A sector and an ellipse, set up with moves:
+//!
+//! ```
+//! use pixel_art::Screen;
+//! let mut s = Screen::new(1);
+//! s.gcol(0, 1);
+//! s.plot(4, 640, 512);     // MOVE to the centre (becomes `prev`)
+//! s.plot(4, 940, 512);     // MOVE to the start: radius 300, angle 0° (`cur`)
+//! s.plot(181, 640, 900);   // PLOT 181: filled sector, anticlockwise to 90°
+//! assert_eq!(s.pixel_at(740, 612), Some(1));   // at 45°: inside
+//! assert_eq!(s.pixel_at(540, 612), Some(0));   // at 135°: outside the slice
+//!
+//! let mut s = Screen::new(1);
+//! s.gcol(0, 2);
+//! s.plot(4, 640, 512);     // centre
+//! s.plot(4, 940, 512);     // horizontal semi-axis 300
+//! s.plot(205, 640, 700);   // PLOT 205: filled ellipse with its top at (640, 700)
+//! assert_eq!(s.pixel_at(900, 512), Some(2));
+//! assert_eq!(s.pixel_at(640, 750), Some(0));   // above the top
+//! ```
+//!
+//! Flood fill inside a circle, then copy a block:
+//!
+//! ```
+//! use pixel_art::Screen;
+//! let mut s = Screen::new(1);
+//! s.gcol(0, 1).circle(640, 512, 200);           // a boundary
+//! s.gcol(0, 2).plot(133, 640, 512);             // PLOT 133: flood fill the background inside
+//! assert_eq!(s.pixel_at(640, 512), Some(2));
+//! assert_eq!(s.pixel_at(100, 100), Some(0));    // outside the circle: untouched
+//!
+//! let mut s = Screen::new(1);
+//! s.gcol(0, 3).plot(69, 100, 100);              // PLOT 69: a single point
+//! s.plot(4, 0, 0).plot(4, 199, 199);            // source rectangle (0,0)–(199,199)
+//! s.plot(190, 600, 600);                        // PLOT 190: copy it, bottom-left to (600,600)
+//! assert_eq!(s.pixel_at(700, 700), Some(3));    // the copied point
+//! assert_eq!(s.pixel_at(100, 100), Some(3));    // the original is still there
+//! ```
 use crate::raster::{self, PixelSet, PxRect, Span};
 use crate::screen::{Coord, Ink, Screen};
 use std::f64::consts::TAU;
 
+/// How a line is drawn: which end pixels to skip and whether it is dotted
+/// (the variations of PLOT groups 0–63). `Default` is a solid line with
+/// both ends.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct LineStyle {
+    /// Don't plot the first pixel (the one containing the start point).
     pub omit_first: bool,
+    /// Don't plot the last pixel (the one containing the end point).
     pub omit_last: bool,
+    /// Plot only where the screen's dot pattern has a 1 bit; every pixel
+    /// along the line, plotted or not, advances the pattern one step.
     pub dotted: bool,
+    /// For dotted lines, carry on from the pattern position the previous
+    /// dotted line stopped at instead of restarting the pattern.
     pub continue_dots: bool,
 }
 
-/// Which side a horizontal line fill scans.
+/// Which way a horizontal line fill (PLOT 72–127) scans, and which pixels
+/// it fills. "Background" and "foreground" are the graphics colour numbers.
 #[derive(Copy, Clone)]
 enum LineFill {
-    /// 72: left and right while the pixel is the background colour.
+    /// 72–79: left and right while the pixel is the background colour.
     LrOverBg,
-    /// 88: right while the pixel is not the background colour.
+    /// 88–95: right while the pixel is not the background colour.
     RightToBg,
-    /// 104: left and right while the pixel is not the foreground colour.
+    /// 104–111: left and right while the pixel is not the foreground colour.
     LrToFg,
-    /// 120: right while the pixel is the foreground colour.
+    /// 120–127: right while the pixel is the foreground colour.
     RightOverFg,
 }
 
 impl Screen {
-    /// BBC BASIC's `PLOT k, x, y`. See the [module docs](crate::plot) for
-    /// the full table of codes.
+    /// BBC BASIC's `PLOT k, x, y`: draw shape `k` using the point (`x`, `y`)
+    /// and the last points visited. See the [module docs](crate::plot) for
+    /// the full rules of every shape.
+    ///
+    /// # Arguments
+    ///
+    /// * `k`: the PLOT code, 0–255. `k AND 3` picks the colour, `k AND 4`
+    ///   whether `x`, `y` are relative or absolute, and `k AND &F8` the
+    ///   shape (tables below).
+    /// * `x`, `y`: logical coordinates, of any number type. With an absolute
+    ///   code they are measured from the graphics origin; with a relative
+    ///   code they are an offset from the graphics cursor.
+    ///
+    /// The point they give is called `new` below; `cur` is the graphics
+    /// cursor (the point visited last, see [`cursor`](Screen::cursor)) and
+    /// `prev` the point visited before that. After the PLOT, whatever it
+    /// drew, `new` becomes the cursor and the old cursor becomes `prev`
+    /// (line fills are the one exception). Everything is clipped to the
+    /// graphics window, and each pixel of a shape is plotted once.
+    ///
+    /// | `k AND 3` | Colour                                                   |
+    /// |-----------|----------------------------------------------------------|
+    /// | 0         | none: just move (whatever the shape group)               |
+    /// | 1         | graphics foreground colour or pattern, with its action   |
+    /// | 2         | logical inverse of each pixel's colour                   |
+    /// | 3         | graphics background colour or pattern, with its action   |
+    ///
+    /// | `k AND 4` | `x`, `y` are                                             |
+    /// |-----------|----------------------------------------------------------|
+    /// | 0         | relative: `new` = `cur` + (`x`, `y`)                     |
+    /// | 4         | absolute: measured from the graphics origin              |
+    ///
+    /// | `k`     | Shape                                       | Points used                 |
+    /// |---------|---------------------------------------------|-----------------------------|
+    /// | 0–7     | solid line                                  | `cur` to `new`              |
+    /// | 8–15    | solid line, last point omitted              | `cur` to `new`              |
+    /// | 16–23   | dotted line, pattern restarted              | `cur` to `new`              |
+    /// | 24–31   | dotted line, last point omitted, restarted  | `cur` to `new`              |
+    /// | 32–39   | solid line, first point omitted             | `cur` to `new`              |
+    /// | 40–47   | solid line, both end points omitted         | `cur` to `new`              |
+    /// | 48–55   | dotted line, first point omitted, continued | `cur` to `new`              |
+    /// | 56–63   | dotted line, both ends omitted, continued   | `cur` to `new`              |
+    /// | 64–71   | single point                                | `new`                       |
+    /// | 72–79   | line fill left and right over background    | starts at `new`             |
+    /// | 80–87   | filled triangle                             | `prev`, `cur`, `new`        |
+    /// | 88–95   | line fill right up to background            | starts at `new`             |
+    /// | 96–103  | filled rectangle                            | corners `cur`, `new`        |
+    /// | 104–111 | line fill left and right up to foreground   | starts at `new`             |
+    /// | 112–119 | filled parallelogram                        | `prev`, `cur`, `new` (+4th) |
+    /// | 120–127 | line fill right over foreground             | starts at `new`             |
+    /// | 128–135 | flood fill over background                  | starts at `new`             |
+    /// | 136–143 | flood fill up to foreground                 | starts at `new`             |
+    /// | 144–151 | circle outline                              | centre `cur`, through `new` |
+    /// | 152–159 | filled circle                               | centre `cur`, through `new` |
+    /// | 160–167 | arc, anticlockwise                          | centre `prev`, `cur`→`new`  |
+    /// | 168–175 | filled segment (arc and chord)              | centre `prev`, `cur`→`new`  |
+    /// | 176–183 | filled sector (pie slice)                   | centre `prev`, `cur`→`new`  |
+    /// | 184–191 | block move (`k AND 3` = 1) or copy (2, 3)   | `prev`–`cur` to `new`       |
+    /// | 192–199 | ellipse outline                             | centre `prev`, `cur`, `new` |
+    /// | 200–207 | filled ellipse                              | centre `prev`, `cur`, `new` |
+    /// | 208–255 | nothing drawn (not implemented)             | `new`                       |
+    ///
+    /// In brief:
+    ///
+    /// * **Lines** run from the pixel containing `cur` to the one containing
+    ///   `new`. Dotted lines use the dot pattern
+    ///   ([`set_dot_pattern`](Screen::set_dot_pattern), `VDU 23,6`).
+    /// * **Line fills** scan along the row from `new` while the pixels are
+    ///   (or are not) the background or foreground colour, and leave `prev`
+    ///   and `cur` at the left and right ends of the filled run.
+    /// * **Rectangles** include both corner pixels. A **parallelogram**'s
+    ///   fourth corner is `prev + new − cur`.
+    /// * **Flood fills** spread through edge-joined pixels that are the
+    ///   background colour (128–135) or are not the foreground colour
+    ///   (136–143).
+    /// * **Circles**: radius = distance from `cur` to `new`, so the relative
+    ///   `PLOT 145,r,0` draws radius `r` around the cursor.
+    /// * **Arcs, segments, sectors**: centre `prev`, radius |`cur` − `prev`|,
+    ///   anticlockwise from the direction of `cur` to the direction of `new`.
+    /// * **Block move/copy**: the source rectangle has corners `prev` and
+    ///   `cur`; its bottom-left pixel goes to `new`. Colours are copied
+    ///   unchanged; a move fills the source with the background colour first.
+    /// * **Ellipses**: centre `prev`; horizontal semi-axis |`cur.x` −
+    ///   `prev.x`|; `new` is the top point, offset sideways to shear it.
+    ///
+    /// # BBC BASIC
+    ///
+    /// `PLOT k,x,y`, which BASIC sends as `VDU 25,k,x;y;`. `MOVE x,y` is
+    /// `PLOT 4,x,y` ([`move_to`](Screen::move_to)) and `DRAW x,y` is
+    /// `PLOT 5,x,y` ([`draw`](Screen::draw)).
+    ///
+    /// # Examples
+    ///
+    /// `MOVE` and `DRAW`, absolute and relative:
+    ///
+    /// ```
+    /// use pixel_art::Screen;
+    /// let mut s = Screen::new(1);          // MODE 1: 320×256 pixels, 4 colours
+    /// s.gcol(0, 1);                        // GCOL 0,1: draw in colour 1
+    /// s.plot(4, 100, 500);                 // PLOT 4 = MOVE 100,500
+    /// s.plot(5, 1100, 500);                // PLOT 5 = DRAW 1100,500
+    /// assert_eq!(s.pixel_at(640, 500), Some(1));
+    /// s.plot(1, 0, 200);                   // PLOT 1: draw relative, 200 units up
+    /// assert_eq!(s.cursor(), (1100.0, 700.0));
+    /// assert_eq!(s.pixel_at(1100, 600), Some(1));
+    /// ```
+    ///
+    /// Two PLOT 85 triangles sharing an edge make a rectangle with no gap:
     ///
     /// ```
     /// use pixel_art::Screen;
     /// let mut s = Screen::new(1);
-    /// s.plot(4, 100, 100);   // MOVE 100,100
-    /// s.plot(4, 1100, 100);  // MOVE 1100,100
-    /// s.plot(85, 640, 900);  // triangle fill to 640,900
-    /// s.plot(157, 50, 0);    // circle fill, radius 50, centred on 640,900
+    /// s.gcol(0, 2);
+    /// s.plot(4, 200, 200).plot(4, 600, 200); // MOVE 200,200: MOVE 600,200
+    /// s.plot(85, 200, 600);                  // triangle (200,200) (600,200) (200,600)
+    /// s.plot(85, 600, 600);                  // triangle (600,200) (200,600) (600,600)
+    /// assert_eq!(s.pixel_at(250, 500), Some(2)); // in the first triangle
+    /// assert_eq!(s.pixel_at(550, 550), Some(2)); // in the second
+    /// assert_eq!(s.pixel_at(400, 400), Some(2)); // on the shared diagonal
+    /// assert_eq!(s.pixel_at(650, 400), Some(0)); // outside
+    /// ```
+    ///
+    /// A GXR circle: move to the centre, then give a point on the circle.
+    ///
+    /// ```
+    /// use pixel_art::Screen;
+    /// let mut s = Screen::new(2);
+    /// s.gcol(0, 3);
+    /// s.plot(4, 640, 512);                 // MOVE to the centre
+    /// s.plot(153, 200, 0);                 // PLOT 153 (152 + 1): filled circle, relative,
+    ///                                      // so the radius is 200
+    /// assert_eq!(s.pixel_at(640, 650), Some(3)); // 138 units from the centre: inside
+    /// assert_eq!(s.pixel_at(640, 750), Some(0)); // 238 units away: outside
+    /// assert_eq!(s.cursor(), (840.0, 512.0));    // the point on the circle
     /// ```
     pub fn plot(&mut self, k: u8, x: impl Coord, y: impl Coord) -> &mut Self {
         let (x, y) = (x.f(), y.f());
@@ -194,6 +572,10 @@ impl Screen {
     // Primitives in absolute logical coordinates
     // ------------------------------------------------------------------
 
+    /// Draw a line between absolute logical points `a` and `b` (from the
+    /// pixel containing `a` to the one containing `b`) with `ink`, skipping
+    /// ends and dotting as `style` says. Lines over 4 × (width + height)
+    /// pixels long are clipped to the graphics window first.
     pub(crate) fn line_abs(&mut self, a: (f64, f64), b: (f64, f64), ink: Ink, style: LineStyle) {
         let (mut x0, mut y0) = self.px_of(a.0, a.1);
         let (mut x1, mut y1) = self.px_of(b.0, b.1);
@@ -236,6 +618,9 @@ impl Screen {
         });
     }
 
+    /// Fill the triangle with corners at absolute logical points `a`, `b`,
+    /// `c`, including every pixel its edges touch (PLOT 80–87). Corners far
+    /// off screen go through [`polygon_abs`](Screen::polygon_abs) instead.
     pub(crate) fn triangle_abs(&mut self, a: (f64, f64), b: (f64, f64), c: (f64, f64), ink: Ink) {
         let p = [self.px_of(a.0, a.1), self.px_of(b.0, b.1), self.px_of(c.0, c.1)];
         let lim = 4 * (self.spec.width + self.spec.height) as i32;
@@ -249,12 +634,17 @@ impl Screen {
     }
 
     /// Inclusive rectangle between two corner points (PLOT 96 semantics).
+    /// The corners are absolute logical points in either order; both corner
+    /// pixels are filled. Clipped to the graphics window.
     pub(crate) fn rect_abs(&mut self, a: (f64, f64), b: (f64, f64), ink: Ink) {
         let (ax, ay) = self.px_of(a.0, a.1);
         let (bx, by) = self.px_of(b.0, b.1);
         self.px_rect_fill(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by), ink);
     }
 
+    /// Fill the inclusive pixel rectangle `(x0, y0)`–`(x1, y1)` (pixel
+    /// coordinates, y down, `x0 <= x1`, `y0 <= y1`) with `ink`, clipped to
+    /// the graphics window.
     pub(crate) fn px_rect_fill(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, ink: Ink) {
         let Some(r) = (PxRect { x0, y0, x1, y1 }).intersect(&self.gwin) else {
             return;
@@ -267,6 +657,9 @@ impl Screen {
     /// Fill (and optionally outline) a polygon given in absolute logical
     /// coordinates. Vertices snap to pixel centres; each pixel is plotted
     /// once.
+    ///
+    /// `rule` decides the inside of self-crossing outlines; `with_edges`
+    /// also plots the edges as lines (always done for fewer than 3 points).
     pub(crate) fn polygon_abs(
         &mut self,
         pts: &[(f64, f64)],
@@ -282,6 +675,7 @@ impl Screen {
     }
 
     /// The pixels a polygon covers, clipped to the graphics window.
+    /// Arguments as for [`polygon_abs`](Screen::polygon_abs).
     pub(crate) fn polygon_set(&self, pts: &[(f64, f64)], rule: raster::FillRule, with_edges: bool) -> PixelSet {
         let clip = self.gwin;
         let mut set = PixelSet::new(clip);
@@ -308,6 +702,7 @@ impl Screen {
     }
 
     /// Rasterise a pixel-space segment into a set, clipping long ones.
+    /// The ends are in pixel units (rounded to the nearest pixel).
     pub(crate) fn edge_into(&self, set: &mut PixelSet, a: (f64, f64), b: (f64, f64)) {
         let r = self.gwin.grow(2);
         if let Some((p, q)) = raster::clip_segment(a, b, &r) {
@@ -322,6 +717,11 @@ impl Screen {
     }
 
     /// Pixels whose centres satisfy `inside`, within a logical bounding box.
+    ///
+    /// `bbox` is `(x0, y0, x1, y1)` in absolute logical coordinates (grown
+    /// by one pixel and clipped to the graphics window); `inside` tests an
+    /// absolute logical point. With `outline`, only pixels with at least one
+    /// edge neighbour outside the shape are returned.
     pub(crate) fn region_pixels(
         &self,
         bbox: (f64, f64, f64, f64),
@@ -380,6 +780,9 @@ impl Screen {
 
     /// Axis-aligned or rotated ellipse (`angle` radians anticlockwise),
     /// centred on a snapped pixel.
+    ///
+    /// `c` is the centre (absolute logical), `rx`, `ry` the semi-axes in
+    /// logical units before rotation. `fill` false draws the outline.
     pub(crate) fn ellipse_abs(
         &mut self,
         c: (f64, f64),
@@ -403,6 +806,11 @@ impl Screen {
     }
 
     /// The GXR's sheared ellipse: `x = a cos t + shear sin t`, `y = b sin t`.
+    ///
+    /// Centred on `c` (snapped to a pixel centre): `a` is the half-width
+    /// along the centre line, `b` the half-height, and the top point is at
+    /// `c + (shear, b)`. Used by PLOT 192–207. `fill` false draws the
+    /// outline.
     pub(crate) fn sheared_ellipse_abs(
         &mut self,
         c: (f64, f64),
@@ -426,6 +834,9 @@ impl Screen {
 
     /// Arc, segment or sector of a circle, from angle `a0` anticlockwise to
     /// `a1` (radians). Equal angles mean the whole circle.
+    ///
+    /// `c` is the centre (absolute logical, snapped to a pixel centre) and
+    /// `r` the radius in logical units. Used by PLOT 160–183.
     pub(crate) fn arc_abs(&mut self, c: (f64, f64), r: f64, a0: f64, a1: f64, kind: ArcKind, ink: Ink) {
         let c = self.snap_abs(c.0, c.1);
         let r = r.abs().max(1e-9);
@@ -470,6 +881,10 @@ impl Screen {
         }
     }
 
+    /// Horizontal line fill (PLOT 72–127) from pixel `(px, py)`: scan as
+    /// `kind` says within the graphics window, fill the run with `ink`, and
+    /// return its left and right end columns. `None` (and nothing drawn) if
+    /// the start pixel is outside the window or fails the colour test.
     fn line_fill(&mut self, px: i32, py: i32, kind: LineFill, ink: Ink) -> Option<(i32, i32)> {
         if !self.gwin.contains(px, py) {
             return None;
@@ -548,6 +963,10 @@ impl Screen {
         }
     }
 
+    /// PLOT 184–191: copy the pixel rectangle with corners at logical points
+    /// `a` and `b` so that its bottom-left pixel lands on `dest`. Colour
+    /// numbers are copied raw; writes are clipped to the graphics window.
+    /// With `mv`, the source is first filled with the background colour.
     fn block_copy(&mut self, a: (f64, f64), b: (f64, f64), dest: (f64, f64), mv: bool) {
         let (ax, ay) = self.px_of(a.0, a.1);
         let (bx, by) = self.px_of(b.0, b.1);
@@ -574,9 +993,13 @@ impl Screen {
     }
 }
 
+/// Which part of a circle [`arc_abs`](Screen::arc_abs) draws.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ArcKind {
+    /// Just the curve (PLOT 160–167).
     Arc,
+    /// The region between the arc and its chord (PLOT 168–175).
     Segment,
+    /// The pie slice between the arc and two radii (PLOT 176–183).
     Sector,
 }

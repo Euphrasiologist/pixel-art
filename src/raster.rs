@@ -1,28 +1,54 @@
 //! Pixel-space rasterisation helpers. Everything here works in integer
 //! screen pixels (x right, y down) and knows nothing about palettes.
+//!
+//! Callers such as [`plot`](crate::plot) convert logical points to pixels first.
+//! The pieces:
+//!
+//! * [`Span`] and [`PxRect`]: inclusive runs and rectangles of pixels.
+//! * [`line`](fn@line): Bresenham lines, visiting each pixel once; [`clip_segment`]
+//!   clips very long ones first.
+//! * [`triangle_spans`] and [`polygon_spans`]: scan conversion into spans.
+//!   Triangles include every pixel their edges touch; polygons sample pixel
+//!   centres with a half-open rule, choosing the inside by [`FillRule`].
+//! * [`PixelSet`]: collects the pixels of a compound shape so each is
+//!   plotted exactly once (needed for EOR and inverse plotting).
+//!
+//! Only [`FillRule`] is public (re-exported as `pixel_art::FillRule`).
 
 /// A horizontal run of pixels `x0..=x1` on row `y`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Span {
+    /// The row (pixel y, 0 at the top).
     pub y: i32,
+    /// First column of the run (inclusive).
     pub x0: i32,
+    /// Last column of the run (inclusive).
     pub x1: i32,
 }
 
 /// An inclusive pixel rectangle.
+///
+/// Covers columns `x0..=x1` and rows `y0..=y1` (y down); valid when
+/// `x0 <= x1` and `y0 <= y1`. The screen's graphics window is one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PxRect {
+    /// Left column (inclusive).
     pub x0: i32,
+    /// Top row (inclusive).
     pub y0: i32,
+    /// Right column (inclusive).
     pub x1: i32,
+    /// Bottom row (inclusive).
     pub y1: i32,
 }
 
 impl PxRect {
+    /// Whether pixel `(x, y)` is inside the rectangle (edges included).
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
     }
 
+    /// The overlap of two rectangles, or `None` if they don't overlap.
     pub fn intersect(&self, o: &PxRect) -> Option<PxRect> {
         let r = PxRect {
             x0: self.x0.max(o.x0),
@@ -33,6 +59,7 @@ impl PxRect {
         (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
     }
 
+    /// The rectangle enlarged by `n` pixels on every side.
     pub fn grow(&self, n: i32) -> PxRect {
         PxRect { x0: self.x0 - n, y0: self.y0 - n, x1: self.x1 + n, y1: self.y1 + n }
     }
@@ -64,13 +91,17 @@ pub(crate) fn line(x0: i32, y0: i32, x1: i32, y1: i32, mut f: impl FnMut(i32, i3
     }
 }
 
-/// Number of pixels `line` visits.
+/// Number of pixels `line` visits: the larger of the x and y distances,
+/// plus one.
 pub(crate) fn line_len(x0: i32, y0: i32, x1: i32, y1: i32) -> i64 {
     (x1 as i64 - x0 as i64).abs().max((y1 as i64 - y0 as i64).abs()) + 1
 }
 
 /// Liang–Barsky clip of a segment in continuous pixel space against a
 /// rectangle. Returns the clipped endpoints.
+///
+/// The rectangle's edges are taken as the lines through its edge pixels'
+/// coordinates. Returns `None` if no part of the segment is inside.
 pub(crate) fn clip_segment(
     (x0, y0): (f64, f64),
     (x1, y1): (f64, f64),
@@ -126,17 +157,67 @@ pub(crate) fn triangle_spans(p: [(i32, i32); 3]) -> Vec<Span> {
 }
 
 /// Fill rule for polygons that cross themselves.
+///
+/// A polygon whose outline crosses itself, such as a five-pointed star drawn
+/// as one path, has regions that the outline goes round more than once. The
+/// fill rule decides whether those are inside. To test a point, imagine a
+/// ray from it out to infinity and look at the edges it crosses:
+///
+/// * [`NonZero`](FillRule::NonZero) (the default): add 1 for each edge
+///   going one way (say upwards) and subtract 1 for each going the other
+///   way. The point is inside if the total, the *winding number*, is not
+///   0. Everything the outline goes round is filled solid.
+/// * [`EvenOdd`](FillRule::EvenOdd): count the crossings. The point is
+///   inside if the count is odd, so regions alternate between filled and
+///   empty: overlaps become holes.
+///
+/// For outlines that don't cross themselves both rules give the same
+/// result. Use it with
+/// [`Screen::polygon_fill_rule`](crate::Screen::polygon_fill_rule);
+/// [`Screen::polygon_fill`](crate::Screen::polygon_fill) always uses
+/// `NonZero`. `polygon_fill_rule` also plots the outline's edges with
+/// `NonZero`, but fills only the interior pixel centres with `EvenOdd`.
+///
+/// # Examples
+///
+/// A pentagram's central pentagon is wound round twice:
+///
+/// ```
+/// use pixel_art::{FillRule, Screen};
+/// let star = [(640, 912), (405, 188), (1020, 636), (260, 636), (875, 188)];
+///
+/// let mut s = Screen::new(1);
+/// s.gcol(0, 1).polygon_fill_rule(&star, FillRule::NonZero);
+/// assert_eq!(s.pixel_at(640, 512), Some(1));   // centre filled
+///
+/// let mut s = Screen::new(1);
+/// s.gcol(0, 1).polygon_fill_rule(&star, FillRule::EvenOdd);
+/// assert_eq!(s.pixel_at(640, 512), Some(0));   // centre left as a hole
+/// assert_eq!(s.pixel_at(640, 800), Some(1));   // the points are filled either way
+///
+/// assert_eq!(FillRule::default(), FillRule::NonZero);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum FillRule {
     /// Fill everything the outline winds around (no holes in a star).
+    ///
+    /// A point is inside if the outline's winding number around it is not
+    /// zero. This is the default.
     #[default]
     NonZero,
     /// Alternate inside/outside at each crossing (a pentagram gets a hole).
+    ///
+    /// A point is inside if a ray from it crosses the outline an odd number
+    /// of times.
     EvenOdd,
 }
 
 /// Interior spans of a polygon whose vertices are given in pixel units
 /// (pixel `i` has its centre at `i`), sampled at pixel centres.
+///
+/// Each edge counts for rows from its lower end (included) up to its upper
+/// end (excluded), so shared vertices are not counted twice. Fewer than 3
+/// vertices give no spans; the result is clipped to `clip`.
 pub(crate) fn polygon_spans(pts: &[(f64, f64)], rule: FillRule, clip: &PxRect) -> Vec<Span> {
     let mut spans = Vec::new();
     if pts.len() < 3 {
@@ -194,24 +275,30 @@ pub(crate) fn polygon_spans(pts: &[(f64, f64)], rule: FillRule, clip: &PxRect) -
 /// A set of pixels inside a bounding rectangle, used to plot each pixel of
 /// a compound shape exactly once (so EOR plotting works).
 pub(crate) struct PixelSet {
+    // The bounding rectangle; pixels outside it are ignored.
     r: PxRect,
+    // Width of `r` in pixels (the stride of `bits`).
     w: usize,
+    // One flag per pixel of `r`, row by row from the top-left.
     bits: Vec<bool>,
 }
 
 impl PixelSet {
+    /// An empty set covering rectangle `r` (which must be valid).
     pub fn new(r: PxRect) -> PixelSet {
         let w = (r.x1 - r.x0 + 1) as usize;
         let h = (r.y1 - r.y0 + 1) as usize;
         PixelSet { r, w, bits: vec![false; w * h] }
     }
 
+    /// Add pixel `(x, y)`; ignored if it is outside the bounding rectangle.
     pub fn insert(&mut self, x: i32, y: i32) {
         if self.r.contains(x, y) {
             self.bits[(y - self.r.y0) as usize * self.w + (x - self.r.x0) as usize] = true;
         }
     }
 
+    /// Add every pixel of a span, clipped to the bounding rectangle.
     pub fn insert_span(&mut self, s: Span) {
         if s.y < self.r.y0 || s.y > self.r.y1 {
             return;
@@ -223,6 +310,7 @@ impl PixelSet {
         }
     }
 
+    /// Call `f(x, y)` for each pixel in the set, row by row from the top.
     pub fn for_each(&self, mut f: impl FnMut(i32, i32)) {
         for (i, &b) in self.bits.iter().enumerate() {
             if b {
